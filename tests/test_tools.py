@@ -212,7 +212,8 @@ def test_bash_char_limit(workdir: Path) -> None:
 
 
 # about 50 mb in 999-char lines, far more than the MAX_CHARS returned
-BIG = f"head -c 50000000 /dev/zero | tr '\\0' x | fold -w 999"
+# yes is fast enough to finish well inside a 3s timeout on slow ci runners too
+BIG = "yes \"$(printf '%0998d' 0)\" | head -c 50000000"
 
 
 def peak_memory(function) -> tuple[object, int]:
