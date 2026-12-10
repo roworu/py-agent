@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import main
+from fakes import FakeServer
 from modules import tui
 
 
@@ -73,3 +74,15 @@ def test_unknown_argument(start, capsys: pytest.CaptureFixture) -> None:
         start("--nope")
     assert e.value.code == 2
     assert "usage: py-agent" in capsys.readouterr().err
+
+
+def test_print_dropped_connection_exits_with_error(monkeypatch: pytest.MonkeyPatch, workdir: Path, write_settings,
+                                                  server: FakeServer) -> None:
+    """-p against a server that drops the connection exits with an error message, not a traceback."""
+    write_settings({"providers": {"p": {"baseUrl": server.url, "models": [{"id": "m"}]}}})
+    server.replies.append(b"")
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(sys, "argv", ["py-agent", "-p", "hi"])
+    with pytest.raises(SystemExit) as e:
+        main.main()
+    assert str(e.value.code).startswith("error: ")

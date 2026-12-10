@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
@@ -302,3 +303,84 @@ def test_undo_outside_git_keeps_files(agent: Agent, fake_llm: FakeLLM, workdir: 
     assert agent.turns == [(1, None, None)]
     assert agent.undo() == "w"
     assert (workdir / "f").read_text() == "x"
+
+
+# a failed compaction must not lose the turn it was making room for
+
+
+def contents(messages: list[dict]) -> list[str]:
+    """Contents without the system prompt."""
+    return [m["content"] for m in messages if m["role"] != "system"]
+
+
+@pytest.mark.parametrize("error", [llm.ContextTooLong("context length exceeded"), llm.ApiError("503 down")])
+def test_failed_compaction_after_too_long_keeps_turn(agent: Agent, fake_llm: FakeLLM, error: llm.ApiError) -> None:
+    """The server rejects the turn as too long and the summary request fails too: the message stays and saving stays in step."""
+    agent.run("hello", Recorder())
+    fake_llm.replies += [llm.ContextTooLong("context length exceeded"), error]
+    with pytest.raises(llm.ApiError):
+        agent.run("big", Recorder())
+    assert contents(agent.messages) == ["hello", "ok", "big"]
+    assert saved(agent) == agent.messages[1:]
+    agent.run("next", Recorder())
+    assert contents(fake_llm.requests[-1]["messages"]) == ["hello", "ok", "big", "next"]
+    assert saved(agent) == agent.messages[1:]
+
+
+def test_failed_auto_compaction_keeps_turn(agent: Agent, fake_llm: FakeLLM) -> None:
+    """Auto-compact near the context window fails: the message stays and saving stays in step."""
+    agent.set_model(replace(agent.model, context_window=100))
+    fake_llm.replies += [assistant("ok", usage={"prompt_tokens": 90, "completion_tokens": 5}), llm.ApiError("503 down")]
+    agent.run("hello", Recorder())
+    with pytest.raises(llm.ApiError):
+        agent.run("big", Recorder())
+    assert contents(agent.messages) == ["hello", "ok", "big"]
+    assert saved(agent) == agent.messages[1:]
+
+
+def test_undo_forgets_undone_turn_usage(agent: Agent, fake_llm: FakeLLM) -> None:
+    """The token usage of an undone turn doesn't make the next message compact the conversation."""
+    agent.set_model(replace(agent.model, context_window=100))
+    fake_llm.replies += [assistant("one-ok", usage={"prompt_tokens": 5, "completion_tokens": 5}),
+                         assistant("two-ok", usage={"prompt_tokens": 90, "completion_tokens": 5})]
+    events = Recorder()
+    agent.run("one", events)
+    agent.run("two", events)
+    agent.undo()
+    agent.run("three", events)
+    assert ("compacted",) not in events.log
+    assert len(fake_llm.requests) == 3
+    assert contents(fake_llm.requests[-1]["messages"]) == ["one", "one-ok", "three"]
+
+
+# undo and redo must not overwrite what the user changed by hand after the turn
+
+
+@pytest.fixture
+def changed(config: Config, git_workdir: Path, fake_llm: FakeLLM) -> Agent:
+    """An agent whose last turn edited a.txt and created new.txt in a git repo."""
+    (git_workdir / "a.txt").write_text("original")
+    agent = Agent(config, git_workdir)
+    fake_llm.replies += [
+        assistant("", [call("1", "edit", path="a.txt", oldText="original", newText="changed"),
+                       call("2", "write", path="new.txt", content="n")]),
+        assistant("done"),
+    ]
+    agent.run("change", Recorder())
+    return agent
+
+
+@pytest.mark.parametrize("name", ["a.txt", "new.txt"])
+def test_undo_keeps_hand_edits(changed: Agent, git_workdir: Path, name: str) -> None:
+    """A file the turn changed and the user then edited keeps the user's edit after undo."""
+    (git_workdir / name).write_text("hand edit")
+    changed.undo()
+    assert (git_workdir / name).read_text() == "hand edit"
+
+
+def test_redo_keeps_hand_edits(changed: Agent, git_workdir: Path) -> None:
+    """A file the user edited after undo keeps the user's edit after redo."""
+    changed.undo()
+    (git_workdir / "a.txt").write_text("hand edit")
+    changed.redo()
+    assert (git_workdir / "a.txt").read_text() == "hand edit"

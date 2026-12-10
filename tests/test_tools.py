@@ -3,6 +3,7 @@
 import json
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 from threading import Event
 
@@ -208,6 +209,34 @@ def test_bash_char_limit(workdir: Path) -> None:
     out = run("bash", workdir, command=f"head -c {tools.MAX_CHARS * 2} /dev/zero | tr '\\0' z")
     assert out.startswith(f"[output truncated to last {tools.MAX_CHARS} chars]\n")
     assert out.endswith("z" * tools.MAX_CHARS)
+
+
+# about 50 mb in 999-char lines, far more than the MAX_CHARS returned
+BIG = f"head -c 50000000 /dev/zero | tr '\\0' x | fold -w 999"
+
+
+def peak_memory(function) -> tuple[object, int]:
+    """function's result and the most memory python held at once while it ran."""
+    tracemalloc.start()
+    try:
+        result = function()
+        return result, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def test_bash_big_output_memory_bounded(workdir: Path) -> None:
+    """A command printing far more than is returned never has all its output in memory at once."""
+    out, peak = peak_memory(lambda: run("bash", workdir, command=f"{BIG}; echo last-line"))
+    assert peak < 10_000_000
+    assert out.startswith("[output truncated") and out.endswith("last-line")
+
+
+def test_bash_big_output_before_timeout_memory_bounded(workdir: Path) -> None:
+    """Output printed before a timeout kill is not all kept in memory either."""
+    out, peak = peak_memory(lambda: run("bash", workdir, command=f"{BIG}; echo last-line; sleep 10", timeout=3))
+    assert peak < 10_000_000
+    assert "last-line" in out and "[killed after 3s timeout]" in out
 
 
 # specs and run

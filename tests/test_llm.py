@@ -2,6 +2,7 @@
 
 import io
 import json
+import socket
 import urllib.error
 from threading import Event
 
@@ -229,3 +230,23 @@ def test_unreachable_server(model: Model) -> None:
     """A refused connection is an ApiError naming the url."""
     with pytest.raises(llm.ApiError, match="127.0.0.1:9/v1/chat/completions"):
         complete(model)
+
+
+@pytest.mark.parametrize("reply", [b"", b"garbage\r\n\r\n"], ids=["closed", "bad-status-line"])
+def test_broken_response_before_headers(server: FakeServer, reply: bytes) -> None:
+    """A server that closes the connection or answers garbage before any headers is an ApiError."""
+    server.replies.append(reply)
+    with pytest.raises(llm.ApiError):
+        complete(Model("p", "m", server.url, "", {}))
+
+
+def test_timeout_before_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server that accepts but never answers is an ApiError once the timeout passes."""
+    # listening without accepting: the connect succeeds and the reply never comes
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        real = llm.urllib.request.urlopen
+        monkeypatch.setattr(llm.urllib.request, "urlopen", lambda req, timeout: real(req, timeout=0.3))
+        with pytest.raises(llm.ApiError):
+            complete(Model("p", "m", f"http://127.0.0.1:{sock.getsockname()[1]}/v1", "", {}))

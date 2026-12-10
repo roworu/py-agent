@@ -6,8 +6,9 @@ import os
 import signal
 import subprocess
 import time
+from collections import deque
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 
 MAX_LINES = 2000
 MAX_CHARS = 50_000
@@ -70,24 +71,36 @@ def bash(cwd: Path, stop: Event, command: str, timeout: int = 120) -> str:
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
-    while True:
-        try:
-            out, _ = proc.communicate(timeout=0.1)
-            break
-        except subprocess.TimeoutExpired:
-            timed_out = time.monotonic() > deadline
-            if stop.is_set() or timed_out:
-                # the group may have exited since the last poll
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                # keep what it printed before the kill
-                out, _ = proc.communicate()
-                break
+    # only the tail is kept, so a huge output never sits in memory at once
+    tail: deque[bytes] = deque(maxlen=MAX_LINES)
+    count = 0
 
-    lines: list[str] = out.decode(errors="replace").splitlines()
+    def drain() -> None:
+        nonlocal count
+        for line in proc.stdout:
+            tail.append(line)
+            count += 1
+
+    reader = Thread(target=drain, daemon=True)
+    reader.start()
+    while reader.is_alive():
+        reader.join(0.1)
+        timed_out = reader.is_alive() and time.monotonic() > deadline
+        if reader.is_alive() and (stop.is_set() or timed_out):
+            # the group may have exited since the last poll
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            # keep what it printed before the kill
+            reader.join()
+            break
+    proc.wait()
+    proc.stdout.close()
+
+    lines: list[str] = b"".join(tail).decode(errors="replace").splitlines()
+    total = count - len(tail) + len(lines)
     text: str = "\n".join(lines[-MAX_LINES:])
-    if len(lines) > MAX_LINES:
-        text = f"[output truncated, showing last {MAX_LINES} of {len(lines)} lines]\n{text}"
+    if total > MAX_LINES:
+        text = f"[output truncated, showing last {MAX_LINES} of {total} lines]\n{text}"
     if len(text) > MAX_CHARS:
         text = f"[output truncated to last {MAX_CHARS} chars]\n{text[-MAX_CHARS:]}"
     if proc.returncode:

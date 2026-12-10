@@ -1,11 +1,13 @@
 """e2e fixtures: the pyinstaller binary (built like CI, or $PY_AGENT_BIN) and a pty driver for its tui."""
 
+import contextlib
 import fcntl
 import importlib.util
 import json
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -137,9 +139,10 @@ class Tui:
 
     def close(self) -> None:
         """Kill if still running and release the terminal."""
-        if self.proc.poll() is None:
-            self.proc.kill()
-            self.proc.wait()
+        # the whole group: killing only the onefile bootloader leaves its python child running
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        self.proc.wait()
         os.close(self.fd)
 
 

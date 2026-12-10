@@ -88,6 +88,9 @@ def complete(
                 raise error from None
         except urllib.error.URLError as e:
             raise ApiError(f"{url}: {e.reason}") from None
+        # a dropped connection, garbage or a timeout before any headers
+        except (OSError, http.client.HTTPException) as e:
+            raise ApiError(f"{url}: {e or type(e).__name__}") from None
         if delay is None:
             raise error from None
         if on_retry:

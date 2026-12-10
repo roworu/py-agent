@@ -73,7 +73,8 @@ class FakeServer:
     """OpenAI-compatible /chat/completions on localhost; replies come from a queue, requests are recorded."""
 
     def __init__(self) -> None:
-        # each reply is an assistant message dict (streamed as sse), or (status, body) for an http error
+        # each reply is an assistant message dict (streamed as sse), (status, body) for an http error,
+        # or raw bytes written as the whole response before closing (b"" drops the connection unanswered)
         self.replies: list = []
         self.requests: list[dict] = []
         self.headers: list[dict] = []
@@ -85,6 +86,10 @@ class FakeServer:
                 server.requests.append({"path": self.path, **body})
                 server.headers.append(dict(self.headers))
                 reply = server.replies.pop(0) if server.replies else assistant("ok")
+                if isinstance(reply, bytes):
+                    self.wfile.write(reply)
+                    self.close_connection = True
+                    return
                 if isinstance(reply, tuple):
                     status, text = reply
                     self.send_response(status)

@@ -49,7 +49,7 @@ Every conversation is saved to `<config dir>/sessions/<folder path>/<start time>
 
 ## Undo
 
-Before and after each message, py-agent snapshots the folder's files into a separate git repo in `<config dir>/snapshots/`; your own repo is never touched. `/undo` restores only the files that changed during the dropped turn, whether by `write`, `edit` or `bash`. As in opencode, this only works when the folder is inside a git repo (files in `.gitignore` are skipped); elsewhere `/undo` drops the messages only.
+Before and after each message, py-agent snapshots the folder's files into a separate git repo in `<config dir>/snapshots/`; your own repo is never touched. `/undo` restores only the files that changed during the dropped turn, whether by `write`, `edit` or `bash`. A file you edited yourself since then is left as you left it, by `/undo` and `/redo` alike. As in opencode, this only works when the folder is inside a git repo (files in `.gitignore` are skipped); elsewhere `/undo` drops the messages only.
 
 ## System prompt
 

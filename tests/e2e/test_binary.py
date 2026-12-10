@@ -350,3 +350,147 @@ def test_reasoning_and_tool_error(tui, settings, server: FakeServer) -> None:
     assert sent[2]["reasoning_content"] == "deep-thought"
     assert sent[3]["role"] == "tool" and sent[3]["content"].startswith("Error:")
     assert t.quit() == 0
+
+
+def test_compaction_failure_keeps_turn(tui, settings, server: FakeServer, workdir: Path, config_dir: Path) -> None:
+    """Too long, then the summary request is too long too: the failed message stays in the conversation and the file."""
+    too_long = (400, '{"error": "context length exceeded"}')
+    server.replies += [assistant("first-ok"), too_long, too_long, assistant("next-ok")]
+    t = tui()
+    t.say("hello")
+    t.wait_text("first-ok")
+    t.say("big")
+    t.wait_text("context length exceeded")
+    t.say("next")
+    t.wait_text("next-ok")
+    t.wait(lambda: [m["content"] for m in session_messages(config_dir, workdir) if m["role"] == "user"]
+           == ["hello", "big", "next"], what="all three messages saved")
+    assert [m["content"] for m in server.requests[-1]["messages"] if m["role"] == "user"] == ["hello", "big", "next"]
+    assert t.quit() == 0
+
+
+def test_auto_compaction_failure_keeps_turn(tui, settings, server: FakeServer) -> None:
+    """Auto-compact near contextWindow fails: the failed message is still there for the next compaction."""
+    settings([{"id": "m", "contextWindow": 100}])
+    server.replies += [assistant("first-ok", usage={"prompt_tokens": 90, "completion_tokens": 5}),
+                       (400, '{"error": "compact-failed"}'), assistant("summary-text"), assistant("next-ok")]
+    t = tui()
+    t.say("hello")
+    t.wait_text("first-ok")
+    t.say("big")
+    t.wait_text("compact-failed")
+    t.say("next")
+    t.wait_text("next-ok")
+    # the second summary request covers the conversation so far, the failed message included
+    assert "big" in [m["content"] for m in server.requests[2]["messages"] if m["role"] == "user"]
+    assert t.quit() == 0
+
+
+def test_dropped_connection_shown(tui, settings, server: FakeServer) -> None:
+    """A server dropping the connection is shown as an error and the app keeps working."""
+    server.replies += [b"", assistant("recovered")]
+    t = tui()
+    t.say("one")
+    t.wait_text("error:")
+    assert t.proc.poll() is None
+    t.say("two")
+    t.wait_text("recovered")
+    assert t.quit() == 0
+
+
+def test_print_dropped_connection(binary: Path, workdir: Path, env: dict, settings, server: FakeServer) -> None:
+    """-p against a server dropping the connection exits 1 with an error line, not a traceback."""
+    server.replies.append(b"")
+    out = run(binary, workdir, env, "-p", "hi")
+    assert out.returncode == 1
+    assert out.stderr.startswith("error: ") and "Traceback" not in out.stderr
+
+
+def peak_rss(proc: subprocess.Popen) -> int:
+    """Peak resident memory in kB of the python process the onefile bootloader started."""
+    child = (Path(f"/proc/{proc.pid}/task/{proc.pid}/children").read_text().split() or [proc.pid])[0]
+    status = Path(f"/proc/{child}/status").read_text()
+    return int(next(line for line in status.splitlines() if line.startswith("VmHWM:")).split()[1])
+
+
+def test_bash_big_output_memory_bounded(tui, settings, server: FakeServer) -> None:
+    """A bash command printing about 50 mb doesn't grow the app's memory by anything like that."""
+    server.replies += [assistant("", [call("1", "bash", command="head -c 50000000 /dev/zero | tr '\\0' x | fold -w 999; echo last-line")]),
+                       assistant("big-done")]
+    t = tui()
+    before = peak_rss(t.proc)
+    t.say("print a lot")
+    t.wait_text("big-done", timeout=60)
+    assert peak_rss(t.proc) - before < 25_000
+    assert server.requests[1]["messages"][-1]["content"].endswith("last-line")
+    assert t.quit() == 0
+
+
+HELP_END = "esc stops the current answer"
+
+
+def command(t, line: str) -> None:
+    """Clear the input, send a slash command and wait until it's handled; /help after it marks the point."""
+    for text in (line, "/help"):
+        # undo puts the undone message back into the input
+        t.press("end")
+        t.type("\x7f" * 40)
+        seen = t.text.count(HELP_END)
+        t.say(text)
+    t.wait(lambda: t.text.count(HELP_END) > seen, what=f"{line} handled")
+
+
+@pytest.fixture
+def changed(tui, settings, server: FakeServer, workdir: Path):
+    """The tui after a turn that edited keep.txt and created new.txt in a git repo."""
+    subprocess.run(["git", "init", "-q"], cwd=workdir, check=True)
+    (workdir / "keep.txt").write_text("original")
+    server.replies += [
+        assistant("", [call("1", "write", path="new.txt", content="n"),
+                       call("2", "edit", path="keep.txt", oldText="original", newText="changed")]),
+        assistant("changed-it"),
+    ]
+    t = tui()
+    t.say("change things")
+    t.wait_text("changed-it")
+    return t
+
+
+@pytest.mark.parametrize("name", ["keep.txt", "new.txt"])
+def test_undo_keeps_hand_edits(changed, workdir: Path, name: str) -> None:
+    """/undo leaves a file the user edited after the turn as the user left it."""
+    (workdir / name).write_text("hand edit")
+    command(changed, "/undo")
+    assert (workdir / name).read_text() == "hand edit"
+    assert changed.quit() == 0
+
+
+def test_redo_keeps_hand_edits(changed, workdir: Path) -> None:
+    """/redo leaves a file the user edited after /undo as the user left it."""
+    command(changed, "/undo")
+    assert (workdir / "keep.txt").read_text() == "original"
+    (workdir / "keep.txt").write_text("hand edit")
+    command(changed, "/redo")
+    assert (workdir / "keep.txt").read_text() == "hand edit"
+    assert changed.quit() == 0
+
+
+def test_undo_forgets_undone_turn_usage(tui, settings, server: FakeServer, workdir: Path, config_dir: Path) -> None:
+    """After /undo of a turn that filled the context, the next message is sent without compacting."""
+    settings([{"id": "m", "contextWindow": 100}])
+    server.replies += [assistant("one-ok", usage={"prompt_tokens": 5, "completion_tokens": 5}),
+                       assistant("two-ok", usage={"prompt_tokens": 90, "completion_tokens": 5}),
+                       assistant("three-ok")]
+    t = tui()
+    t.say("one")
+    t.wait_text("one-ok")
+    t.say("two")
+    t.wait_text("two-ok")
+    command(t, "/undo")
+    t.say("three")
+    # a compaction would add a request and start a new session; either way the turn ends saved like this
+    t.wait(lambda: [m["role"] for m in session_messages(config_dir, workdir)[-2:]] == ["user", "assistant"]
+           and session_messages(config_dir, workdir)[-2]["content"] == "three", what="third turn saved")
+    assert len(server.requests) == 3
+    assert [m["content"] for m in server.requests[-1]["messages"] if m["role"] == "user"] == ["one", "three"]
+    assert t.quit() == 0

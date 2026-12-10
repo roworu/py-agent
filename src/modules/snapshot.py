@@ -25,10 +25,16 @@ def take(git_dir: Path, cwd: Path) -> str | None:
 
 
 def restore(git_dir: Path, cwd: Path, current: str, target: str) -> None:
-    """Make the files that differ between two snapshots look as they do in target."""
+    """Make the files that differ between two snapshots look as they do in target, skipping files edited since current."""
+    def names(a: str, b: str, filter: str = "") -> set[str]:
+        out = _git(git_dir, cwd, "diff", "--name-only", "--no-renames", "-z", f"--diff-filter={filter}", a, b)
+        return {p for p in out.split("\0") if p}
+
+    _git(git_dir, cwd, "add", "-A", ".")
+    edited = names(current, _git(git_dir, cwd, "write-tree").strip())
+
     def changed(filter: str) -> list[str]:
-        out = _git(git_dir, cwd, "diff", "--name-only", "--no-renames", "-z", f"--diff-filter={filter}", current, target)
-        return [p for p in out.split("\0") if p]
+        return sorted(names(current, target, filter) - edited)
 
     for path in changed("D"):
         (cwd / path).unlink(missing_ok=True)

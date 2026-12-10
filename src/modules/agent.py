@@ -130,6 +130,8 @@ class Agent:
         i, before, after = turn = self.turns.pop()
         self.undone.append((turn, self.messages[i:]))
         del self.messages[i:]
+        # the undone turn's usage would trigger a needless auto-compact
+        self.usage = None
         if before and after:
             snapshot.restore(self.snapshots, self.cwd, after, before)
         self._rewrite()
@@ -168,9 +170,12 @@ class Agent:
         """Compact the messages before this turn and keep the turn's own; return its new index, None if not compacted."""
         pending = self.messages[turn:]
         del self.messages[turn:]
-        done = self.compact()
-        new_turn = len(self.messages)
-        self.messages += pending
+        # a failed compaction must not lose the turn
+        try:
+            done = self.compact()
+        finally:
+            new_turn = len(self.messages)
+            self.messages += pending
         if done and self.events:
             self.events.compacted()
         return new_turn if done else None

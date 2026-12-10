@@ -10,7 +10,7 @@ import pytest
 from rich.console import Console
 from textual.widgets import Markdown, Static
 
-from fakes import FakeLLM, assistant, call
+from fakes import FakeLLM, FakeServer, assistant, call
 from modules import llm, plugins, tui
 from modules.agent import Agent
 from modules.config import Config
@@ -168,6 +168,22 @@ def test_api_error_shown(app: Chat, fake_llm: FakeLLM) -> None:
         await say(app, pilot, "a")
         assert log(app)[-1] == ("error", "error: 500 boom")
         assert not app.busy
+        await say(app, pilot, "b")
+        assert log(app)[-1] == ("md", "fine")
+    drive(app, script)
+
+
+def test_dropped_connection_shown(config: Config, workdir: Path, server: FakeServer) -> None:
+    """A server dropping the connection is shown as an error and the app stays usable."""
+    agent = Agent(config, workdir)
+    agent.set_model(replace(agent.model, base_url=server.url))
+    app = Chat(agent)
+    server.replies += [b"", assistant("fine")]
+
+    async def script(pilot) -> None:
+        await say(app, pilot, "a")
+        assert log(app)[-1][0] == "error"
+        assert app.is_running and not app.busy
         await say(app, pilot, "b")
         assert log(app)[-1] == ("md", "fine")
     drive(app, script)

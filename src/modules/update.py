@@ -1,5 +1,6 @@
 """Self update: compare with the latest github release and replace the running binary with it."""
 
+import http.client
 import json
 import os
 import platform
@@ -62,10 +63,13 @@ def install() -> str:
         with urllib.request.urlopen(DOWNLOAD + asset(), timeout=60) as resp, tmp.open("wb") as f:
             while chunk := resp.read(1 << 16):
                 f.write(chunk)
+            # a connection closed early can end the reads without an error
+            if resp.length:
+                raise http.client.IncompleteRead(b"", resp.length)
         tmp.chmod(0o755)
         # the running process keeps the old file open, so replacing it is safe
         os.replace(tmp, path)
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         tmp.unlink(missing_ok=True)
         return f"Error: {e}"
     return "updated, restart py-agent to use the new version"
